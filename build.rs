@@ -1,6 +1,9 @@
-#[cfg(windows)]
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
     let mut res = winres::WindowsResource::new();
+    if cfg!(unix) {
+        res.set_windres_path("x86_64-w64-mingw32-windres").set_ar_path("x86_64-w64-mingw32-ar");
+    }
     res.set_icon("icon.ico");
     res.set("ProductName", "fuckHttp Browser Selector");
     res.set("FileDescription", "Browser selector for intercepted URLs");
@@ -9,9 +12,4 @@ fn main() {
     res.set("ProductVersion", "0.1.0");
     res.set("FileVersion", "0.1.0");
     res.compile().unwrap();
-}
-
-#[cfg(not(windows))]
-fn main() {
-    // 非Windows平台不需要资源文件
 }

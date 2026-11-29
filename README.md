@@ -2,8 +2,6 @@
 
 一个Windows应用程序，用于拦截URL重定向并允许用户选择使用哪个浏览器打开链接。
 
-故事背景：https://linux.do/t/topic/914393
-
 ## 功能特性
 
 - 拦截来自QQ、微信、企业微信安全页面的URL
@@ -28,7 +26,7 @@ fuckHttp.exe "https://example.com"
 
 ### 支持的URL模式
 
-- QQ电脑版: `https://c.pc.qq.com/ios.html?level=14&url=*`
+- QQ电脑版: `https://c.pc.qq.com/middlect.html?pfurl=*`（兼容旧版 `ios.html?level=14&url=*`）
 - 微信: `https://weixin110.qq.com/security/readtemplate?*`
 - 企业微信: `https://open.work.weixin.qq.com/wwopen/mpnews?*`
 
@@ -53,7 +51,7 @@ cargo clean
 
 ### 依赖项
 
-- eframe: GUI框架
+- egui、winit：界面布局、窗口和输入
 - regex: URL模式匹配
 - reqwest: URL提取的HTTP请求
 - winreg: Windows注册表访问
@@ -61,14 +59,18 @@ cargo clean
 
 ## 配置
 
+从 WSL 构建 Windows 版需要 MinGW-w64 和 Rust 的 `x86_64-pc-windows-gnu` 目标。运行 `bash scripts/build-windows.sh`，成品位于 `target/x86_64-pc-windows-gnu/release/fuckHttp.exe`。
+
 应用程序将配置存储在:
 ```
 %APPDATA%\fuckHttp\config.json
 ```
 
-配置包括:
-- 隐藏的浏览器列表
-- 自定义浏览器命令
+首次启动时，如果还没有此文件，程序会迁移临时目录里仍存在的 `browser_selector_config.json`。之后清理临时目录不会重置浏览器选择。
+
+设置会记住隐藏的浏览器、主题和毛玻璃透明度。浅色与深色主题使用不透明背景；选择毛玻璃后可拖动透明度滑块，数值越大，背景越通透。
+
+启动器和设置页各显示最多六行浏览器，更多项目可在列表内滚动查看。
 
 ## 系统集成
 

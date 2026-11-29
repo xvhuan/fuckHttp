@@ -1,11 +1,20 @@
 #![windows_subsystem = "windows"]
 
-use eframe::{egui, NativeOptions};
 use is_elevated::is_elevated;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+mod glass;
+mod host;
+mod cpu_surface;
+mod material;
+mod browser_list;
+mod appearance;
+mod ink;
+mod contour;
+mod compositor;
+mod backdrop;
+mod preferences;
+use preferences::Config;
 use std::process::Command;
 use winreg::enums::*;
 use winreg::RegKey;
@@ -37,6 +46,11 @@ fn extract_real_url_sync(input_url: &str) -> (String, bool) {
          // QQ电脑版拦截页面处理
          if host.contains("c.pc.qq.com") {
              let query_pairs: std::collections::HashMap<_, _> = parsed_url.query_pairs().collect();
+             if let Some(url_param) = query_pairs.get("pfurl") {
+                 if url_param.starts_with("http://") || url_param.starts_with("https://") {
+                     return (url_param.to_string(), false);
+                 }
+             }
              if let Some(url_param) = query_pairs.get("url") {
                  let decoded_url = urlencoding::decode(url_param).unwrap_or_else(|_| url_param.clone());
                  if decoded_url.starts_with("http://") || decoded_url.starts_with("https://") {
@@ -186,30 +200,6 @@ struct Browser {
     hidden: bool,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct Config {
-    hidden_browsers: Vec<String>,
-}
-
-fn get_config_path() -> PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push("browser_selector_config.json");
-    path
-}
-
-fn load_config() -> Config {
-    fs::read_to_string(get_config_path())
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default()
-}
-
-fn save_config(config: &Config) {
-    if let Ok(content) = serde_json::to_string_pretty(config) {
-        fs::write(get_config_path(), content).ok();
-    }
-}
-
 fn get_browsers_from_hive(hive: &RegKey, browsers: &mut Vec<Browser>) {
     if let Ok(key) = hive.open_subkey("SOFTWARE\\Clients\\StartMenuInternet") {
         for subkey_name in key.enum_keys().filter_map(Result::ok) {
@@ -232,9 +222,8 @@ fn get_browsers_from_hive(hive: &RegKey, browsers: &mut Vec<Browser>) {
     }
 }
 
-fn get_installed_browsers() -> Vec<Browser> {
+fn get_installed_browsers(config: &Config) -> Vec<Browser> {
     let mut browsers = Vec::new();
-    let config = load_config();
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     get_browsers_from_hive(&hklm, &mut browsers);
@@ -260,6 +249,9 @@ enum UrlExtractionState {
 }
 
 struct BrowserSelectorApp {
+    config: Config,
+    glass: glass::Glass,
+    config_error: Option<String>,
     browsers: Vec<Browser>,
     url_to_open: String,
     original_url: String,
@@ -268,36 +260,30 @@ struct BrowserSelectorApp {
     last_window_height: f32,
     last_click_time: std::time::Instant,
     toast_message: Option<(String, std::time::Instant)>,
-    first_frame: bool,
     url_extraction_state: UrlExtractionState,
     wechat_extraction_handle: Option<std::thread::JoinHandle<Option<String>>>,
 }
 
 impl BrowserSelectorApp {
-    fn new(cc: &eframe::CreationContext<'_>, url_to_open: String, browsers: Vec<Browser>) -> Self {
+    fn new(ctx: &egui::Context, hwnd: isize, url_to_open: String, browsers: Vec<Browser>, config: Config, config_error: Option<String>) -> Self {
         let mut fonts = egui::FontDefinitions::default();
 
-        if let Ok(font_data) = std::fs::read("C:\\Windows\\Fonts\\msyh.ttc") {
-            fonts
-                .font_data
-                .insert("my_font".to_owned(), egui::FontData::from_owned(font_data));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "my_font".to_owned());
-        } else if let Ok(font_data) = std::fs::read("C:\\Windows\\Fonts\\simhei.ttf") {
-            fonts
-                .font_data
-                .insert("my_font".to_owned(), egui::FontData::from_owned(font_data));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "my_font".to_owned());
+        let system_fonts = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
+        let body = egui::FontFamily::Proportional;
+        for (key, files) in [("cjk", &["msyh.ttc", "simhei.ttf"][..]), ("ui", &["segoeui.ttf"][..])] {
+            if let Some(data) = files.iter().find_map(|file| std::fs::read(system_fonts.join(file)).ok()) {
+                fonts.font_data.insert(key.into(), egui::FontData::from_owned(data));
+                fonts.families.entry(body.clone()).or_default().insert(0, key.into());
+            }
         }
+        let mut emphasis = fonts.families[&body].clone();
+        if let Ok(data) = std::fs::read(system_fonts.join("seguisb.ttf")) {
+            fonts.font_data.insert("semibold".into(), egui::FontData::from_owned(data));
+            emphasis.insert(0, "semibold".into());
+        }
+        fonts.families.insert(egui::FontFamily::Name("semibold".into()), emphasis);
 
-        cc.egui_ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts);
 
         // 提取真实URL
         let original_url = url_to_open.clone();
@@ -310,6 +296,9 @@ impl BrowserSelectorApp {
         };
 
         Self {
+            glass: glass::Glass::new(ctx, hwnd, &config),
+            config,
+            config_error,
             browsers,
             url_to_open: extracted_url,
             original_url,
@@ -318,7 +307,6 @@ impl BrowserSelectorApp {
             last_window_height: 0.0,
             last_click_time: std::time::Instant::now(),
             toast_message: None,
-            first_frame: true,
             url_extraction_state,
             wechat_extraction_handle: None,
         }
@@ -381,8 +369,8 @@ fn unregister_app() -> std::io::Result<()> {
     Ok(())
 }
 
-impl eframe::App for BrowserSelectorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl BrowserSelectorApp {
+    fn update(&mut self, ctx: &egui::Context) {
         // 处理异步URL提取
         match &self.url_extraction_state {
             UrlExtractionState::Pending => {
@@ -422,126 +410,99 @@ impl eframe::App for BrowserSelectorApp {
             _ => {}
         }
         
-        // 计算当前窗口高度（根据实际浏览器数量）
-        let mut window_height = 20.0; // 基础边距
-        
-        // URL提取状态提示（所有状态都需要预留空间）
-        match &self.url_extraction_state {
-            UrlExtractionState::Loading | UrlExtractionState::Success | UrlExtractionState::Failed(_) => {
-                window_height += 20.0;
-            }
-            UrlExtractionState::Pending => {
-                // 对于非异步处理的URL，如果已提取则显示
-                if self.original_url != self.url_to_open {
-                    window_height += 20.0;
-                }
-            }
-        }
-        
-        // URL滚动框：固定高度
-        window_height += 60.0;
-        
-        // 分隔线
-        window_height += 20.0;
-        
-        // 浏览器选项高度（根据实际可见浏览器数量）
-        let visible_browsers_count = self.browsers.iter().filter(|b| !b.hidden).count();
-        if visible_browsers_count > 0 {
-            window_height += visible_browsers_count as f32 * 50.0;
-            window_height += 20.0;
-        }
-        
-        // 底部边距
-        window_height += 25.0;
-        
-        // 设置界面固定高度
-        if self.show_settings {
-            window_height = 500.0;
-        }
-        
-        // 在第一帧或高度变化时立即设置窗口尺寸
-        if self.first_frame || (self.last_window_height - window_height).abs() > 1.0 {
-            if self.first_frame {
-                self.first_frame = false;
-            }
-            self.last_window_height = window_height;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.0, window_height)));
-            ctx.request_repaint();
-        }
+        let inset = 16.0;
 
-        let mut style = (*ctx.style()).clone();
-        match dark_light::detect() {
-            dark_light::Mode::Dark => {
-                style.visuals = egui::Visuals::dark();
-            }
-            dark_light::Mode::Light => {
-                style.visuals = egui::Visuals::light();
-            }
-            dark_light::Mode::Default => {
-                style.visuals = egui::Visuals::light();
-            }
-        }
+        self.glass.backdrop(ctx);
 
-        style.visuals.widgets.inactive.rounding = egui::Rounding::from(5.0);
-        style.visuals.widgets.hovered.rounding = egui::Rounding::from(5.0);
-        style.visuals.widgets.active.rounding = egui::Rounding::from(5.0);
-        style.visuals.window_rounding = egui::Rounding::from(8.0);
-        ctx.set_style(style);
-
-        egui::TopBottomPanel::top("title_bar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("title_bar").show_separator_line(false)
+            .frame(egui::Frame::none().inner_margin(egui::Margin { left: inset, right: inset, top: 10., bottom: 4. })).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("fuckHttp");
+                self.glass.adapt(ui);
+                let (title_slot, _) = ui.allocate_exact_size(egui::vec2(94., 26.), egui::Sense::hover());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.style_mut().spacing.button_padding = egui::vec2(4.0, 2.0);
-                    if ui.add(egui::Button::new("❌").small()).clicked() {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    if glass::toolbar(ui, glass::Action::Close, false).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.add(egui::Button::new("🔧").small()).clicked() {
+                    if glass::toolbar(ui, glass::Action::Settings, self.show_settings).clicked() {
                         self.show_settings = !self.show_settings;
                         self.message = None; // Clear message when toggling settings
+                        ctx.request_repaint();
                     }
-                    if ui.add(egui::Button::new("📋").small()).on_hover_text("复制链接").clicked() {
+                    if glass::toolbar(ui, glass::Action::Copy, false).clicked() {
                         ui.output_mut(|o| o.copied_text = self.url_to_open.clone());
                         self.toast_message = Some(("链接已复制到剪贴板".to_string(), std::time::Instant::now()));
                     }
                 });
+                ui.painter().text(title_slot.left_center(), egui::Align2::LEFT_CENTER,
+                    if self.show_settings { "设置" } else { "fuckHttp" },
+                    egui::FontId::new(19., egui::FontFamily::Name("semibold".into())), ui.visuals().text_color());
             });
         });
 
-        if self.show_settings {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("设置");
-                ui.add_space(10.0);
-
+        let bottom = egui::CentralPanel::default().frame(egui::Frame::none().inner_margin(
+            egui::Margin { left: inset, right: inset, top: 6., bottom: 0. }
+        )).show(ctx, |ui| {
+            if self.show_settings {
+                self.glass.adapt(ui);
+                if let Some(message) = &self.config_error { ui.label(message); }
+                if ui.add_enabled_ui(self.config_error.is_none(), |ui| appearance::controls(ui, &mut self.glass)).inner {
+                    let next = Config { theme: self.glass.theme, transparency: self.glass.transparency, ..self.config.clone() };
+                    match preferences::save(&next) {
+                        Ok(()) => { self.config = next; self.message = None; }
+                        Err(error) => {
+                            self.glass.theme = self.config.theme;
+                            self.glass.transparency = self.config.transparency.min(100);
+                            self.message = Some(format!("设置未保存：{error}"));
+                        }
+                    }
+                }
                 ui.separator();
-                ui.heading("浏览器列表");
-                let mut config_changed = false;
+                ui.label(egui::RichText::new("浏览器列表").size(14.));
+                ui.separator();
+                let mut changed = None;
+                browser_list::show(ui, "settings-browsers", self.browsers.len(), 25., |ui| {
                 for browser in &mut self.browsers {
                     ui.horizontal(|ui| {
-                        ui.label(&browser.name);
+                        self.glass.adapt(ui);
+                        let width = (ui.available_width() - 64.).max(1.);
+                        ui.allocate_ui_with_layout(egui::vec2(width, 25.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(width);
+                            ui.add(egui::Label::new(&browser.name).truncate(true));
+                        });
                         let button_text = if browser.hidden { "显示" } else { "隐藏" };
-                        if ui.button(button_text).clicked() {
+                        if ui.add_enabled_ui(self.config_error.is_none(), |ui|
+                            material::small(ui, button_text, egui::vec2(56.,25.), false)).inner.clicked() {
                             browser.hidden = !browser.hidden;
-                            config_changed = true;
+                            changed = Some(browser.name.clone());
                         }
                     });
                 }
 
-                if config_changed {
-                    let hidden_browsers = self
-                        .browsers
-                        .iter()
-                        .filter(|b| b.hidden)
-                        .map(|b| b.name.clone())
-                        .collect();
-                    save_config(&Config { hidden_browsers });
+                });
+                if let Some(name) = changed {
+                    let mut hidden_browsers = self.config.hidden_browsers.clone();
+                    hidden_browsers.retain(|entry| entry != &name);
+                    if self.browsers.iter().any(|b| b.name == name && b.hidden) { hidden_browsers.push(name.clone()); }
+                    let next = Config { hidden_browsers, ..self.config.clone() };
+                    if let Err(error) = preferences::save(&next) {
+                        if let Some(browser) = self.browsers.iter_mut().find(|b| b.name == name) { browser.hidden = !browser.hidden; }
+                        self.message = Some(format!("设置未保存：{error}"));
+                    } else {
+                        self.config = next;
+                        self.message = None;
+                    }
                 }
 
                 ui.separator();
 
-                ui.add_space(10.0);
-
-                if ui.button("注册到系统").clicked() {
+                self.glass.adapt(ui);
+                let (register, unregister) = ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                    (material::small(ui, "注册到系统", egui::vec2(width,32.), false).clicked(),
+                     material::small(ui, "从系统卸载", egui::vec2(width,32.), false).clicked())
+                }).inner;
+                if register {
                     if !is_elevated() {
                         let exe = std::env::current_exe().unwrap();
                         match runas::Command::new(exe).arg("--register").status() {
@@ -561,8 +522,7 @@ impl eframe::App for BrowserSelectorApp {
                         }
                     }
                 }
-                ui.add_space(5.0);
-                if ui.button("从系统卸载").clicked() {
+                if unregister {
                     if !is_elevated() {
                         let exe = std::env::current_exe().unwrap();
                         match runas::Command::new(exe).arg("--unregister").status() {
@@ -586,65 +546,49 @@ impl eframe::App for BrowserSelectorApp {
                     ui.add_space(10.0);
                     ui.label(msg);
                 }
-            });
-        } else {
-            egui::CentralPanel::default()
-                 .frame(
-                     egui::Frame::none()
-                         .inner_margin(egui::Margin::same(10.0))
-                         .fill(ctx.style().visuals.window_fill()),
-                 )
-                 .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    
-                    // 显示URL提取状态
+            } else {
+                    self.glass.adapt(ui);
                     match &self.url_extraction_state {
                         UrlExtractionState::Loading => {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new("⏳ 正在获取真实链接...").color(egui::Color32::from_rgb(255, 165, 0)).size(12.0)));
+                                ui.add(egui::Label::new(egui::RichText::new("⏳ 正在获取真实链接...").size(12.0)));
                             });
                             ui.add_space(2.0);
                         }
                         UrlExtractionState::Success => {
                             if self.original_url != self.url_to_open {
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new("🔓 已提取真实链接").color(egui::Color32::from_rgb(0, 150, 0)).size(12.0)));
+                                    ui.add(egui::Label::new(egui::RichText::new("🔓 已提取真实链接").size(12.0)));
                                 });
                                 ui.add_space(2.0);
                             }
                         }
                         UrlExtractionState::Failed(error) => {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&format!("❌ 提取失败: {}", error)).color(egui::Color32::from_rgb(255, 0, 0)).size(12.0)));
+                                ui.add(egui::Label::new(egui::RichText::new(&format!("❌ 提取失败: {}", error)).size(12.0)));
                             });
                             ui.add_space(2.0);
                         }
                         _ => {}
                     }
                     
-                    // URL显示区域：强制固定60px高度容器
-                    let url_rect = ui.allocate_response(egui::vec2(ui.available_width(), 60.0), egui::Sense::hover());
-                    ui.allocate_ui_at_rect(url_rect.rect, |ui| {
-                        ui.set_clip_rect(url_rect.rect); // 强制裁剪超出部分
-                        egui::ScrollArea::vertical()
-                            .max_height(60.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&self.url_to_open).size(14.0)).wrap(true));
+                    self.glass.adapt(ui);
+                    let font = egui::FontId::proportional(15.);
+                    let line = ui.painter().round_to_pixel(ui.fonts(|fonts| fonts.row_height(&font)));
+                    let height = 3. * line;
+                    egui::ScrollArea::vertical().id_source("url").max_height(height).min_scrolled_height(height).auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let job = egui::text::LayoutJob::single_section(self.url_to_open.clone(), egui::TextFormat {
+                                font_id: font, line_height: Some(line), color: ui.visuals().text_color(), ..Default::default()
                             });
-                    });
-                    ui.add_space(8.0);
-
+                            ui.add(egui::Label::new(job).wrap(true));
+                        });
                     ui.separator();
-
-                    ui.add_space(10.0);
-                    let button_width = ui.available_width() - 20.0;
-                    ui.vertical_centered(|ui| {
-                        let visible_browsers: Vec<_> = self.browsers.iter().filter(|b| !b.hidden).collect();
-                        for (index, browser) in visible_browsers.iter().enumerate() {
-                            let button = egui::Button::new(&browser.name)
-                                .min_size(egui::vec2(button_width, 40.0));
-                            if ui.add(button).clicked() {
+                    let count = self.browsers.iter().filter(|browser| !browser.hidden).count();
+                    browser_list::show(ui, "launch-browsers", count, 40., |ui| {
+                    let button_width = ui.available_width();
+                    for browser in self.browsers.iter().filter(|browser| !browser.hidden) {
+                            if self.glass.button(ui, &browser.name, button_width).clicked() {
                                 // 更安全的命令解析方式
                                 let command = browser.command.trim();
                                 let executable = if command.starts_with('"') {
@@ -668,15 +612,16 @@ impl eframe::App for BrowserSelectorApp {
                                 }
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
-                            // 只在不是最后一个按钮时添加间距
-                            if index < visible_browsers.len() - 1 {
-                                ui.add_space(5.0);
-                            }
-                        }
-                        // 在所有按钮后添加底部边距
-                        ui.add_space(5.0);
+                    }
                     });
-                });
+            }
+            ui.cursor().top() - ui.spacing().item_spacing.y
+        }).inner;
+        let height = (bottom - ctx.screen_rect().top() + inset).ceil();
+        if (self.last_window_height - height).abs() >= 1.0 {
+            self.last_window_height = height;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400., height)));
+            ctx.request_repaint();
         }
 
         // 点击外部区域关闭窗口，但避免在文本选择时误触发
@@ -715,22 +660,8 @@ impl eframe::App for BrowserSelectorApp {
     }
 }
 
-fn load_icon(path: &str) -> Option<egui::IconData> {
-    let (icon_rgba, icon_width, icon_height) = {
-        let image = image::open(path).ok()?.to_rgba8();
-        let (width, height) = image.dimensions();
-        let rgba = image.into_raw();
-        (rgba, width, height)
-    };
 
-    Some(egui::IconData {
-        rgba: icon_rgba,
-        width: icon_width,
-        height: icon_height,
-    })
-}
-
-fn main() -> Result<(), eframe::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
 
     if args.contains(&"--register".to_string()) {
@@ -755,55 +686,15 @@ fn main() -> Result<(), eframe::Error> {
         "https://www.google.com".to_string()
     };
 
-    let all_browsers = get_installed_browsers();
+    let config = preferences::load();
+    let config_error = config.as_ref().err().map(|error| format!("配置读取失败：{error}"));
+    let config = config.unwrap_or_default();
+    let all_browsers = get_installed_browsers(&config);
     
-    // 计算初始窗口高度，避免越界
-    let mut initial_height = 20.0; // 基础边距
-    
-    // URL提取状态提示（假设可能有）
-    let (extracted_url, _) = extract_real_url_sync(&url_to_open);
-    if extracted_url != url_to_open {
-        initial_height += 20.0;
-    }
-    
-    // URL滚动框：固定高度
-    initial_height += 60.0;
-    
-    // 分隔线
-    initial_height += 20.0;
-    
-    // 浏览器选项高度
-    let visible_browsers_count = all_browsers.iter().filter(|b| !b.hidden).count();
-    if visible_browsers_count > 0 {
-        initial_height += visible_browsers_count as f32 * 50.0;
-        initial_height += 20.0; // 额外底部边距
-    }
-    
-    // 底部边距
-    initial_height += 25.0;
+    let visible = all_browsers.iter().filter(|browser| !browser.hidden).count();
+    let initial_height = 136. + visible.min(browser_list::LIMIT) as f32 * 46.;
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([400.0, initial_height]) // 使用计算的初始高度
-        .with_decorations(false)
-        .with_always_on_top()
-        .with_window_level(egui::WindowLevel::AlwaysOnTop)
-        .with_resizable(false) // 通过代码控制大小，不允许手动调整
-        .with_transparent(true);
-
-    if let Some(icon) = load_icon("./icon.ico") {
-        viewport = viewport.with_icon(icon);
-    }
-
-    let options = NativeOptions {
-        centered: true,
-        follow_system_theme: false,
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "fuckHttp",
-        options,
-        Box::new(move |cc| Box::new(BrowserSelectorApp::new(cc, url_to_open, all_browsers))),
-    )
+    host::run(initial_height, move |ctx, hwnd| {
+        BrowserSelectorApp::new(ctx, hwnd, url_to_open, all_browsers, config, config_error)
+    })
 }
