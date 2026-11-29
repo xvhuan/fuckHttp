@@ -12,7 +12,7 @@ use windows::{
     },
     UI::Composition::{
         CompositionPath, CompositionPathGeometry, CompositionVisualSurface,
-        Compositor, Desktop::DesktopWindowTarget, DropShadow, ShapeVisual, SpriteVisual,
+        Core::CompositorController, Desktop::DesktopWindowTarget, DropShadow, ShapeVisual, SpriteVisual,
     },
 };
 use windows_sys::Win32::{Foundation::RECT, Graphics::Dwm::*, UI::WindowsAndMessaging::*};
@@ -65,7 +65,7 @@ pub struct Backplate {
     silhouette: CompositionVisualSurface,
     factory: ID2D1Factory,
     _target: DesktopWindowTarget,
-    _compositor: Compositor,
+    controller: CompositorController,
     _queue: Option<DispatcherQueueController>,
     plate: Plate,
     popup: isize,
@@ -84,7 +84,8 @@ impl Backplate {
                     apartmentType: DQTAT_COM_STA,
                 })?)
             };
-            let compositor = Compositor::new()?;
+            let controller = CompositorController::new()?;
+            let compositor = controller.Compositor()?;
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP
                     | WS_EX_NOACTIVATE
@@ -149,7 +150,7 @@ impl Backplate {
                 silhouette,
                 factory,
                 _target: target,
-                _compositor: compositor,
+                controller,
                 _queue: queue,
                 plate,
                 popup,
@@ -202,7 +203,8 @@ impl Backplate {
                     self.shadow.SetBlurRadius(20. * scale)?;
                     self.clip.SetPath(&window_path(&self.factory, size.X, size.Y, radius as f32)?)?;
                 }
-                self.visual.SetIsVisible(frosted)
+                self.visual.SetIsVisible(frosted)?;
+                self.controller.Commit()
             };
             if let Err(err) = configure() {
                 eprintln!("Composition backplate: {err}");
