@@ -43,23 +43,24 @@ fn luminance(rgb: u32, transmission: f32) -> f32 {
         + 0.0722 * linear((rgb >> 16) & 255)
 }
 
-fn initial_light_ink(hwnd: isize, transparency: u8) -> bool {
+fn sample(hwnd: isize, initial: Option<u8>, previous: bool) -> bool {
+    let transmission = initial.unwrap_or(100) as f32 / 100.;
     unsafe {
         let mut rect: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut rect) == 0 {
-            return false;
+            return previous;
         }
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if width < 1 || height < 1 {
-            return false;
+            return previous;
         }
         let screen = GetDC(0);
         if screen == 0 {
-            return false;
+            return previous;
         }
         let memory = CreateCompatibleDC(screen);
         let bitmap = CreateCompatibleBitmap(screen, 2, height);
-        let mut dark = 0;
+        let (mut dark, mut bright) = (0, 0);
         if memory != 0 && bitmap != 0 {
             let saved = SelectObject(memory, bitmap);
             for (column, offset) in [(0, 10), (1, 390)] {
@@ -78,9 +79,16 @@ fn initial_light_ink(hwnd: isize, transparency: u8) -> bool {
                     continue;
                 }
                 for band in 0..10 {
-                    let rgb = GetPixel(memory, column, height * (4 * band + 2 * column + 1) / 40);
-                    if rgb != u32::MAX && luminance(rgb, transparency as f32 / 100.) < 0.175 {
-                        dark += 1;
+                    let row = height * (4 * band + 2 * column + 1) / 40;
+                    let point = POINT { x: rect.left + width * offset / 400, y: rect.top + row };
+                    if initial.is_none() && WindowFromPoint(point) != hwnd {
+                        continue;
+                    }
+                    let rgb = GetPixel(memory, column, row);
+                    if rgb != u32::MAX {
+                        let level = luminance(rgb, transmission);
+                        dark += usize::from(level < 0.175);
+                        bright += usize::from(level > 0.19);
                     }
                 }
             }
@@ -93,90 +101,76 @@ fn initial_light_ink(hwnd: isize, transparency: u8) -> bool {
             DeleteDC(memory);
         }
         ReleaseDC(0, screen);
-        consensus(dark, 0, 20, false)
+        consensus(dark, bright, 20, previous)
     }
 }
 
 pub struct Ink {
     light_ink: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
-    _stop: Sender<()>,
+    wake: Sender<()>,
 }
 
 impl Ink {
     pub fn new(hwnd: isize, ctx: Context, seed_transparency: Option<u8>) -> Self {
         let light_ink = Arc::new(AtomicBool::new(
-            seed_transparency.is_some_and(|value| initial_light_ink(hwnd, value)),
+            seed_transparency.is_some() && sample(hwnd, seed_transparency, false),
         ));
         let state = light_ink.clone();
         let active = Arc::new(AtomicBool::new(false));
         let sampling = active.clone();
-        let (stop, wake) = mpsc::channel();
+        let (wake, events) = mpsc::channel();
         std::thread::spawn(move || loop {
+            if !sampling.load(Ordering::Relaxed) {
+                if events.recv().is_err() {
+                    break;
+                }
+                continue;
+            }
             unsafe {
-                let mut rect: RECT = std::mem::zeroed();
-                if sampling.load(Ordering::Relaxed)
-                    && IsWindowVisible(hwnd) != 0
-                    && IsIconic(hwnd) == 0
-                    && GetWindowRect(hwnd, &mut rect) != 0
-                {
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
                     let previous = state.load(Ordering::Relaxed);
-                    let (mut dark, mut bright) = (0, 0);
-                    let dc = GetDC(0);
-                    if dc != 0 {
-                        for index in 0..20 {
-                            let offset = if index % 2 == 0 { 10 } else { 390 };
-                            let x = rect.left + (rect.right - rect.left) * offset / 400;
-                            let y = rect.top + (rect.bottom - rect.top) * (2 * index + 1) / 40;
-                            if WindowFromPoint(POINT { x, y }) != hwnd {
-                                continue;
-                            }
-                            let rgb = GetPixel(dc, x, y);
-                            if rgb == u32::MAX {
-                                continue;
-                            }
-                            let luminance = luminance(rgb, 1.);
-                            if luminance < 0.175 {
-                                dark += 1;
-                            }
-                            if luminance > 0.19 {
-                                bright += 1;
-                            }
-                        }
-                        ReleaseDC(0, dc);
-                    }
-                    let next = consensus(dark, bright, 20, previous);
+                    let next = sample(hwnd, None, previous);
                     if next != previous {
                         state.store(next, Ordering::Relaxed);
                         ctx.request_repaint();
                     }
                 }
             }
-            if !matches!(
-                wake.recv_timeout(Duration::from_millis(180)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
+            if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                events.recv_timeout(Duration::from_millis(32))
+            {
                 break;
             }
         });
         Self {
             light_ink,
             active,
-            _stop: stop,
+            wake,
         }
     }
 
     pub fn enable(&self, enabled: bool) {
-        self.active.store(enabled, Ordering::Relaxed);
-    }
-
-    pub fn color(&self) -> Color32 {
-        if self.light_ink.load(Ordering::Relaxed) {
-            LIGHT
-        } else {
-            DARK
+        if !self.active.swap(enabled, Ordering::Relaxed) && enabled {
+            let _ = self.wake.send(());
         }
     }
+
+    pub fn light(&self) -> bool {
+        self.light_ink.load(Ordering::Relaxed)
+    }
+}
+
+pub fn mix(from: Color32, to: Color32, amount: f32) -> Color32 {
+    let channel = |start: u8, end: u8| egui::lerp(start as f32..=end as f32, amount).round() as u8;
+    Color32::from_rgba_premultiplied(
+        channel(from.r(), to.r()), channel(from.g(), to.g()),
+        channel(from.b(), to.b()), channel(from.a(), to.a()),
+    )
+}
+
+pub fn lightness(color: Color32) -> f32 {
+    egui::remap_clamp(color.r() as f32, DARK.r() as f32..=255., 0.0..=1.0)
 }
 
 #[cfg(test)]

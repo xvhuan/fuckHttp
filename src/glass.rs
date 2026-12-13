@@ -24,7 +24,7 @@ fn white(alpha: u8) -> Color32 {
 pub fn toolbar(ui: &mut Ui, action: Action, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(28., 26.), Sense::click());
     let painter = ui.painter();
-    crate::material::surface(painter, rect.shrink(1.1), 8., false, ui.visuals().text_color() == Color32::WHITE,
+    crate::material::surface(painter, rect.shrink(1.1), 8., false, ui.visuals().text_color(),
         response.hovered() as u8 as f32, response.is_pointer_button_down_on() as u8 as f32, selected || response.has_focus());
     let center = rect.center();
     let pen = Stroke::new(1.55, ui.visuals().text_color());
@@ -108,7 +108,17 @@ impl Glass {
         use crate::preferences::Theme;
         let frosted = self.theme == Theme::Frosted;
         self.ink.enable(frosted && self.presented);
-        self.color = match self.theme { Theme::Light => crate::ink::DARK, Theme::Dark => crate::ink::LIGHT, Theme::Frosted => self.ink.color() };
+        let light = match self.theme {
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::Frosted => self.ink.light(),
+        };
+        let duration = if frosted && self.motion { 0.12 } else { 0. };
+        let target = if light { 1. } else { 0. };
+        let animated = ctx.animate_value_with_time(egui::Id::new("glass-ink"), target, duration);
+        let progress = if duration > 0. { animated } else { target };
+        let eased = progress * progress * (3. - 2. * progress);
+        self.color = crate::ink::mix(crate::ink::DARK, crate::ink::LIGHT, eased);
         self.outline.sync(ctx.pixels_per_point());
         if let Some(plate) = &mut self.plate {
             plate.sync(ctx.pixels_per_point(), frosted);
@@ -141,7 +151,8 @@ impl Glass {
     pub fn adapt(&self, ui: &mut Ui) {
         let ink = self.color;
         ui.visuals_mut().override_text_color = Some(ink);
-        ui.visuals_mut().widgets.noninteractive.bg_stroke.color = if ink == Color32::WHITE { white(56) } else { Color32::from_black_alpha(42) };
+        ui.visuals_mut().widgets.noninteractive.bg_stroke.color =
+            crate::ink::mix(Color32::from_black_alpha(42), white(56), crate::ink::lightness(ink));
     }
 
     pub fn button(&self, ui: &mut Ui, name: &str, width: f32) -> Response {
@@ -159,7 +170,7 @@ impl Glass {
         let rect = slot.shrink(press * 0.55);
         let ink = self.color;
         let radius = rect.height() * 0.5;
-        crate::material::surface(ui.painter(), rect, radius, true, ink == Color32::WHITE, hover, press, false);
+        crate::material::surface(ui.painter(), rect, radius, true, ink, hover, press, false);
         if response.has_focus() {
             ui.painter().rect_stroke(
                 rect,

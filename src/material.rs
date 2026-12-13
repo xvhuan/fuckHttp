@@ -57,7 +57,7 @@ pub fn surface(
     rect: Rect,
     radius: f32,
     large: bool,
-    light_ink: bool,
+    ink: Color32,
     hover: f32,
     press: f32,
     selected: bool,
@@ -75,11 +75,12 @@ pub fn surface(
         },
     );
     painter.add(egui::Shape::mesh(shadow));
-    let fill = if light_ink {
-        tint(0., 13. + 9. * press + if selected { 24. } else { 0. })
-    } else {
-        tint(1., 17. + hover * 14. + if selected { 65. } else { 0. })
-    };
+    let light = crate::ink::lightness(ink);
+    let fill = crate::ink::mix(
+        tint(1., 17. + hover * 14. + if selected { 65. } else { 0. }),
+        tint(0., 13. + 9. * press + if selected { 24. } else { 0. }),
+        light,
+    );
     painter.rect_filled(rect, radius, fill);
     let mut optics = Mesh::default();
     let depth = depth * (1.0 - 0.2 * press);
@@ -93,7 +94,7 @@ pub fn surface(
             let along = (position.x - rect.left()) / rect.width();
             let highlight = glint * (1. - along * 0.50) + return_light * (0.3 + along * 0.65);
             let color = match layer {
-                1 => tint(0., if light_ink { 37. } else { 54. }),
+                1 => tint(0., egui::lerp(54.0..=37.0, light)),
                 2 => tint(1., 58. + 171. * highlight + hover * 12.),
                 3 => tint(1., 12. + 114. * highlight * highlight),
                 4 => {
@@ -115,11 +116,7 @@ pub fn surface(
             radius,
             Stroke::new(
                 1.3,
-                if light_ink {
-                    tint(1., 174.)
-                } else {
-                    tint(0., 130.)
-                },
+                crate::ink::mix(tint(0., 130.), tint(1., 174.), light),
             ),
         );
     }
@@ -134,7 +131,7 @@ pub fn small(ui: &mut egui::Ui, label: &str, size: Vec2, selected: bool) -> egui
         rect.shrink(0.75),
         8.,
         false,
-        ink == Color32::WHITE,
+        ink,
         response.hovered() as u8 as f32,
         response.is_pointer_button_down_on() as u8 as f32,
         selected || response.has_focus(),
