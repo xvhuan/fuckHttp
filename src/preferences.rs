@@ -30,7 +30,7 @@ impl Default for Config {
     }
 }
 
-fn path() -> io::Result<PathBuf> {
+pub fn path() -> io::Result<PathBuf> {
     env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
         .map(|root| PathBuf::from(root).join("fuckHttp").join("config.json"))

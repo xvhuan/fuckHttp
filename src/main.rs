@@ -14,6 +14,7 @@ mod contour;
 mod compositor;
 mod backdrop;
 mod preferences;
+mod updates;
 use preferences::Config;
 use std::process::Command;
 use winreg::enums::*;
@@ -249,6 +250,7 @@ enum UrlExtractionState {
 }
 
 struct BrowserSelectorApp {
+    updates: updates::Updates,
     config: Config,
     glass: glass::Glass,
     config_error: Option<String>,
@@ -296,6 +298,7 @@ impl BrowserSelectorApp {
         };
 
         Self {
+            updates: updates::Updates::start(ctx),
             glass: glass::Glass::new(ctx, hwnd, &config),
             config,
             config_error,
@@ -371,6 +374,7 @@ fn unregister_app() -> std::io::Result<()> {
 
 impl BrowserSelectorApp {
     fn update(&mut self, ctx: &egui::Context) {
+        self.updates.poll();
         // 处理异步URL提取
         match &self.url_extraction_state {
             UrlExtractionState::Pending => {
@@ -424,7 +428,11 @@ impl BrowserSelectorApp {
                     if glass::toolbar(ui, glass::Action::Close, false).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if glass::toolbar(ui, glass::Action::Settings, self.show_settings).clicked() {
+                    let settings = glass::toolbar(ui, glass::Action::Settings, self.show_settings);
+                    if self.updates.available() && !self.show_settings {
+                        ui.painter().circle_filled(settings.rect.right_top() + egui::vec2(-2., 2.), 3.5, egui::Color32::from_rgb(42, 197, 118));
+                    }
+                    if settings.clicked() {
                         self.show_settings = !self.show_settings;
                         self.message = None; // Clear message when toggling settings
                         ctx.request_repaint();
@@ -546,26 +554,29 @@ impl BrowserSelectorApp {
                     ui.add_space(10.0);
                     ui.label(msg);
                 }
+                ui.separator();
+                self.updates.show(ui);
             } else {
                     self.glass.adapt(ui);
+                    let status_color = self.glass.link_status_color(&self.url_extraction_state);
                     match &self.url_extraction_state {
                         UrlExtractionState::Loading => {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new("⏳ 正在获取真实链接...").size(12.0)));
+                                ui.label(egui::RichText::new("⏳ 正在获取真实链接...").size(12.0).color(status_color));
                             });
                             ui.add_space(2.0);
                         }
                         UrlExtractionState::Success => {
                             if self.original_url != self.url_to_open {
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new("🔓 已提取真实链接").size(12.0)));
+                                    ui.label(egui::RichText::new("🔓 已提取真实链接").size(12.0).color(status_color));
                                 });
                                 ui.add_space(2.0);
                             }
                         }
                         UrlExtractionState::Failed(error) => {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&format!("❌ 提取失败: {}", error)).size(12.0)));
+                                ui.label(egui::RichText::new(format!("❌ 提取失败: {}", error)).size(12.0).color(status_color));
                             });
                             ui.add_space(2.0);
                         }

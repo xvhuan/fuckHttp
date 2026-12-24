@@ -155,6 +155,17 @@ impl Glass {
             crate::ink::mix(Color32::from_black_alpha(42), white(56), crate::ink::lightness(ink));
     }
 
+    pub fn link_status_color(&self, state: &crate::UrlExtractionState) -> Color32 {
+        use crate::UrlExtractionState::*;
+        let (dark, light) = match state {
+            Pending | Loading => ([15, 77, 168], [124, 193, 255]),
+            Success => ([0, 99, 58], [86, 231, 155]),
+            Failed(_) => ([172, 32, 43], [255, 128, 133]),
+        };
+        crate::ink::mix(Color32::from_rgb(dark[0], dark[1], dark[2]),
+            Color32::from_rgb(light[0], light[1], light[2]), crate::ink::lightness(self.color))
+    }
+
     pub fn button(&self, ui: &mut Ui, name: &str, width: f32) -> Response {
         let (slot, response) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, name));

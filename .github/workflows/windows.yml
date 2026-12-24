@@ -11,14 +11,20 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - id: version
+        run: echo "version=$(date -u +%Y.%m.%d).$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
       - name: Install Windows toolchain
         run: |
           rustup target add x86_64-pc-windows-gnu
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64
       - name: Build Windows executable
+        env:
+          FUCKHTTP_VERSION: ${{ steps.version.outputs.version }}
         run: bash scripts/build-windows.sh
       - name: Generate checksum
         working-directory: target/x86_64-pc-windows-gnu/release
@@ -46,6 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -eu
           sha256sum --check fuckHttp.exe.sha256
@@ -54,6 +61,6 @@ jobs:
             echo "A newer commit is on main; skipping publication."
             exit 0
           fi
-          tag="v$(date -u +%Y.%m.%d).$GITHUB_RUN_NUMBER"
+          tag="v$VERSION"
           gh release create "$tag" fuckHttp.exe fuckHttp.exe.sha256 \
             --target "$GITHUB_SHA" --title "$tag" --generate-notes --latest

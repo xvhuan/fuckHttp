@@ -9,7 +9,15 @@ fn main() {
     res.set("FileDescription", "Browser selector for intercepted URLs");
     res.set("CompanyName", "iusTech.");
     res.set("LegalCopyright", "Copyright (c) 2025 iusTech.");
-    res.set("ProductVersion", "0.1.0");
-    res.set("FileVersion", "0.1.0");
+    println!("cargo:rerun-if-env-changed=FUCKHTTP_VERSION");
+    println!("cargo:rerun-if-changed=icon.ico");
+    let version = std::env::var("FUCKHTTP_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
+    println!("cargo:rustc-env=FUCKHTTP_VERSION={version}");
+    res.set("ProductVersion", &version);
+    res.set("FileVersion", &version);
+    let mut parts = version.split('.').map(|part| part.parse::<u16>().expect("invalid Windows version"));
+    let number = (0..4).fold(0u64, |value, _| (value << 16) | u64::from(parts.next().unwrap_or(0)));
+    res.set_version_info(winres::VersionInfo::FILEVERSION, number);
+    res.set_version_info(winres::VersionInfo::PRODUCTVERSION, number);
     res.compile().unwrap();
 }
