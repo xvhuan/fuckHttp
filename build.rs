@@ -20,4 +20,8 @@ fn main() {
     res.set_version_info(winres::VersionInfo::FILEVERSION, number);
     res.set_version_info(winres::VersionInfo::PRODUCTVERSION, number);
     res.compile().unwrap();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        let out = std::env::var("OUT_DIR").unwrap();
+        println!("cargo:rustc-link-arg-bins={out}/resource.o");
+    }
 }

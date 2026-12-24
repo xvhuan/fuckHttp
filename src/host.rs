@@ -6,9 +6,9 @@ use std::{error::Error, io, time::Instant};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED,
 };
-use winit::platform::windows::IconExtWindows;
+use winit::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
 use winit::{
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, Window, WindowBuilder, WindowLevel},
@@ -95,7 +95,8 @@ pub fn run(
         .with_decorations(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_inner_size(LogicalSize::new(400., initial_height))
-        .with_window_icon(Icon::from_resource(1, None).ok());
+        .with_window_icon(Icon::from_resource(1, Some(PhysicalSize::new(32, 32))).ok())
+        .with_taskbar_icon(Icon::from_resource(1, Some(PhysicalSize::new(64, 64))).ok());
     if let Some(monitor) = events.primary_monitor() {
         let origin = monitor.position();
         let size = monitor.size();
